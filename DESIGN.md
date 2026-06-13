@@ -31,9 +31,9 @@ with **zero data loss** (see §7.3 and [docs/load-evidence.md](docs/load-evidenc
  │  flush_lsn     │ status │  while a flush is in flight        │ size≥BATCH or every       │         │     └───────────┘
  └───────────────┘ (LSN)  │                                     │ FLUSH_INTERVAL_MS         ▼         │
         ▲                 │                                          checkpoint {lsn} ──▶ _cdc_state  │
-        │  COPY (snapshot  │  ┌────────────┐  keyset pages  ┌──────────────┐                          │
-        └──phase only)─────┼─▶│ Snapshotter│──SELECT *────▶ │ rowToDoc +   │──replaceOne upsert──────▶ (orders/order_items)
-                          │  └────────────┘                │ type mapping │                          │
+        │  keyset-paginated│  ┌────────────┐  keyset pages  ┌──────────────┐                          │
+        └──SELECT (snapshot┼─▶│ Snapshotter│──SELECT *────▶ │ rowToDoc +   │──replaceOne upsert──────▶ (orders/order_items)
+        │   phase only)    │  └────────────┘                │ type mapping │                          │
                           └──────────────────────────────────────────────────────────────────────────┘
 
  Arrow data formats:
@@ -42,13 +42,16 @@ with **zero data loss** (see §7.3 and [docs/load-evidence.md](docs/load-evidenc
    batcher → sink      : MongoDB bulkWrite ops (replaceOne / updateOne $set / soft-delete), unordered
    sink → checkpoint    : {lsn, commitTimeMs} document in _cdc_state
    pipeline → PG        : standby status message confirming flushed LSN (advances slot)
-   snapshot path        : COPY-equivalent SELECT * (keyset paginated) → replaceOne upserts
+   snapshot path        : keyset-paginated SELECT * → replaceOne upserts (COPY is used by the seed, not here)
 ```
 
 Type mapping (PG → BSON, applied on both snapshot and stream paths):
 `bigint → Long`, `numeric → Decimal128`, `timestamptz → Date`, `boolean → Boolean`,
-`integer → Number`, `text/enum/uuid → String`. This is what makes byte-for-byte parity
-(test T5) hold.
+`integer → Number`, `text/enum/uuid → String`. This is what makes field-level parity
+(test T5) hold. `bigint` is delivered by node-postgres as a *string* and converted with
+`Long.fromString`, so IDs above 2^53 round-trip without precision loss. Caveat: PG
+`timestamptz` has microsecond resolution while BSON `Date` is millisecond, so timestamp
+parity is to the millisecond (well within the staleness budget; noted in §7.6).
 
 ---
 
@@ -69,8 +72,16 @@ Type mapping (PG → BSON, applied on both snapshot and stream paths):
    - INSERT → `replaceOne({_id}, doc, upsert)`
    - UPDATE → `updateOne({_id}, {$set: fields}, upsert)` — partial update, not full replace
    - DELETE → `updateOne({_id}, {$set:{_deleted:true,_deleted_at}}, upsert)` — soft delete
+   - TRUNCATE → `deleteMany({})` on the affected collection(s) — the destination
+     equivalent of a PG truncate (so re-seeding the source clears Mongo rather than
+     leaving orphans).
 6. After the Mongo write succeeds, the pipeline persists `{lsn}` to `_cdc_state`, **then**
    sends a standby status confirming that LSN to Postgres (advancing the slot).
+
+The source-decode, batching, and sink-write concerns are three separate units:
+`Pipeline` (orchestration + pgoutput decode) → `Batcher` (the last-write-wins Map) →
+`MongoSink` (the Mongo operator vocabulary). The pipeline core never names a Mongo
+operator, so the sink is swappable.
 
 ### How the replication offset is tracked & persisted across restarts
 The authoritative cursor is the **slot’s `confirmed_flush_lsn`** on the Postgres side,
@@ -79,6 +90,12 @@ mirror the last applied LSN into `_cdc_state` for observability and resume loggi
 restart we `START_REPLICATION` from `0/0`, which makes Postgres resume from
 `confirmed_flush_lsn`. Anything applied-but-not-confirmed before a crash is re-sent and
 absorbed by idempotent upserts (test T6).
+
+During idle / irrelevant-write periods we also advance the slot on keepalives, but only
+when the batch is empty (everything delivered is durably applied) and only up to the
+keepalive’s LSN. That LSN is the walsender’s *sent* position, never ahead of unsent
+relevant changes — so this trims WAL without risking loss. Empirically confirmed: **zero
+data loss across 11 hard `SIGKILL`s under sustained load**, exact count parity every time.
 
 ### Snapshot → stream handoff without losing events
 1. **Create the slot first.** `pg_create_logical_replication_slot` pins a consistent
@@ -160,6 +177,16 @@ since flushes are serialized) and `FLUSH_INTERVAL_MS` × `BATCH_SIZE` (the flush
 matters when batches don’t fill within the interval). `logical_decoding_work_mem` should
 rise with expected single-transaction size.
 
+**On the brief’s tuning categories:** *source read* — capture is **push-based logical
+decoding**, so there is no read-poll interval or read batch size to tune; the source-side
+knobs are the WAL/decode ones above (`logical_decoding_work_mem`, `max_slot_wal_keep_size`)
+plus `SNAPSHOT_CHUNK_SIZE` for the snapshot read. *Transport / back-pressure* — there is no
+separate queue knob: back-pressure is the library’s `flowControl` (the stream pauses while
+a flush runs), so the in-flight bound is `BATCH_SIZE` and overflow accumulates as WAL in
+Postgres, not memory (verified: pipeline RSS stays flat ~220 MiB while the slot retains
+hundreds of MB under overload). *Destination write* — `BATCH_SIZE`, `MONGO_WRITE_CONCERN`,
+`MONGO_POOL_SIZE` above.
+
 ---
 
 ## 7.5 Failure modes
@@ -167,7 +194,13 @@ rise with expected single-transaction size.
 1. **Pipeline crash mid-batch.** On restart, Postgres resumes from the slot’s
    `confirmed_flush_lsn` (only advanced after a durable Mongo write). Events applied but
    not yet confirmed are re-sent; idempotent `_id`-keyed upserts make replay a no-op.
-   *Verified by T6 (kill + restart mid-stream, exact counts, no dupes).*
+   *Verified by T6 (kill + restart mid-stream) and by an 11×-`SIGKILL`-under-load chaos
+   run — exact count parity, no dupes, every time.* Process supervision is the
+   orchestrator’s job: `restart: always` recovers a genuine crash (a non-zero exit the
+   operator didn’t initiate). Note `docker kill`/`docker stop` are *operator-initiated*
+   and, per Docker semantics, suppress the restart policy until the daemon restarts —
+   recover those with `docker compose up -d pipeline` (no data is lost; it resumes from
+   the checkpoint).
 2. **MongoDB write failure (timeout / duplicate key).** `ordered:false` bulk writes report
    per-op errors and continue; a duplicate-key on replay is a no-op (the row is already
    correct). A failed flush is not acknowledged, so the slot doesn’t advance and the batch
@@ -208,6 +241,13 @@ model gives back-pressure naturally, and it is fully sufficient at this scale (i
   stable v2.5.0). A production build might decode pgoutput directly to remove the dep.
 - **No TOAST handling** needed for this schema (no large text/bytea); with TOAST columns,
   unchanged values arrive as placeholders and would need special handling.
+- **Timestamp parity is millisecond-precision** (BSON `Date`), while PG `timestamptz` is
+  microsecond — sub-ms is truncated. Within the staleness budget; full fidelity would mean
+  storing the raw string.
+- **A row created *and* deleted within the same flush window** collapses (last-write-wins)
+  to a soft-delete upsert, leaving an `_id`+`_deleted` tombstone for a row that never
+  logically materialized downstream. It’s filtered out of live counts and is idempotent, so
+  parity holds; a stricter variant would `deleteOne` (no upsert) in that case.
 
 ### What a production-grade version looks like
 - Reader and writers split across processes with a partitioned durable log between them;

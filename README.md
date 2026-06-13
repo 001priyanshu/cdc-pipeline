@@ -131,8 +131,10 @@ Postgres logical-replication knobs (`logical_decoding_work_mem`, `max_slot_wal_k
 ```
 docker-compose.yml      PG (wal_level=logical) + Mongo + pipeline + seed/load/tests
 db/init/01_schema.sql   orders + order_items, FK, enum, publication
-src/                    pipeline.js, snapshot.js, replication.js, mongo.js,
-                        pgtypes.js, schema_sync.js, index.js, config.js, logger.js
+src/                    pipeline.js (orchestrator) · batcher.js (LWW batching) ·
+                        mongo.js (sink) · snapshot.js · replication.js (slot) ·
+                        pgtypes.js (type map) · schema_sync.js · index.js (CLI) ·
+                        config.js · cli.js (arg/sleep) · logger.js
 seed/seed.js            COPY-based seed
 load/load_test.js       load simulation
 tests/                  run_correctness.js + helpers.js  (T1–T10)
