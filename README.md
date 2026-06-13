@@ -94,7 +94,7 @@ suite runs on the host rather than inside a container.
 | T2 | UPDATE propagation (partial `$set`) |
 | T3 | DELETE propagation (soft-delete) |
 | T4 | 10k-row single-transaction count consistency |
-| T5 | Byte-for-byte field parity (type-aware) on 100 random rows/table |
+| T5 | Type-aware field parity on 100 random rows/table (timestamps to ms precision) |
 | T6 | Restart idempotency (kill + restart mid-stream; no loss/dupes) |
 | T7 | Schema change: new column withheld until sync (bonus) |
 | T8 | Schema sync: backfill + resume replicating the new column (bonus) |

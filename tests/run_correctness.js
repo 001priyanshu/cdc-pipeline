@@ -102,7 +102,7 @@ async function t5({ pg, db, schema }) {
       }
     }
   }
-  return { pass: true, reason: '100 rows/table match byte-for-byte across all fields' };
+  return { pass: true, reason: '100 rows/table match across all fields (timestamps to ms precision)' };
 }
 
 // ---- T6: restart idempotency (kill+restart mid-stream) ----

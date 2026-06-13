@@ -151,7 +151,10 @@ All numbers are from Docker Compose on one laptop; full excerpts in
    writers — at 10× a broker’s partitioning earns its operational cost (at 1× it would
    only duplicate the guarantee the WAL already provides).
 3. **Keep a single replication slot** (each extra slot independently re-decodes the whole
-   WAL); optimize the consumer instead. A single slot can sustain well above 50k decode/s.
+   WAL); optimize the consumer instead. The single slot's decoder had clear headroom at
+   our ceiling (under overload `cur_lsn` raced hundreds of MB ahead of `ack_lsn`, i.e. the
+   decoder was outpacing the writer) — so decode is not the 1× limit, though its true
+   ceiling was inferred from that divergence, not measured against an unconstrained sink.
 4. **Deliberate durability choice:** `w=1` + replay, or transaction-batched `w=majority`
    so only the commit waits for majority.
 5. **Promote WAL/spill metrics to alerts:** `restart_lsn` distance and
@@ -182,9 +185,12 @@ decoding**, so there is no read-poll interval or read batch size to tune; the so
 knobs are the WAL/decode ones above (`logical_decoding_work_mem`, `max_slot_wal_keep_size`)
 plus `SNAPSHOT_CHUNK_SIZE` for the snapshot read. *Transport / back-pressure* — there is no
 separate queue knob: back-pressure is the library’s `flowControl` (the stream pauses while
-a flush runs), so the in-flight bound is `BATCH_SIZE` and overflow accumulates as WAL in
-Postgres, not memory (verified: pipeline RSS stays flat ~220 MiB while the slot retains
-hundreds of MB under overload). *Destination write* — `BATCH_SIZE`, `MONGO_WRITE_CONCERN`,
+a flush runs). There is no application-level bounded queue: when the handler blocks, the
+library pauses the TCP socket, so Postgres' WAL is the real buffer and the in-memory
+working set is roughly one `BATCH_SIZE` of events plus whatever the socket buffered before
+the pause. Process memory is therefore empirically flat (RSS ~220 MiB while the slot
+retains hundreds of MB under overload), bounded by socket-pause + WAL rather than a hard
+queue cap. *Destination write* — `BATCH_SIZE`, `MONGO_WRITE_CONCERN`,
 `MONGO_POOL_SIZE` above.
 
 ---
@@ -248,6 +254,19 @@ model gives back-pressure naturally, and it is fully sufficient at this scale (i
   to a soft-delete upsert, leaving an `_id`+`_deleted` tombstone for a row that never
   logically materialized downstream. It’s filtered out of live counts and is idempotent, so
   parity holds; a stricter variant would `deleteOne` (no upsert) in that case.
+- **Snapshot pagination assumes an integer/bigint PK.** The keyset pager casts the cursor
+  to `::bigint` (`snapshot.js`), so although the type map handles UUID/text values on the
+  *stream* path, an actual UUID/text **primary key** would break the snapshot. Our schema
+  uses `BIGSERIAL` PKs, so this is a scoped assumption, not a live bug — generalizing it
+  means making the keyset cursor PK-type-aware.
+- **The slot is advanced at message-LSN granularity, not transaction-commit boundaries.** A
+  size-triggered flush can ack an LSN that falls inside an already-committed transaction.
+  This is safe because non-streaming pgoutput only ever decodes *committed* transactions and
+  delivers them in order, so a resume re-sends the remainder of that transaction and
+  idempotent upserts absorb it — but it does mean PG transaction atomicity is **not**
+  preserved downstream (a reader can briefly observe a partially-applied transaction in
+  Mongo, within the staleness budget). Whole-transaction flushing would fix it at a
+  throughput cost.
 
 ### What a production-grade version looks like
 - Reader and writers split across processes with a partitioned durable log between them;
