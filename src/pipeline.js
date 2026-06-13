@@ -292,6 +292,19 @@ class Pipeline {
       `metrics: applied=${this.appliedTotal} ops/s=${opsPerSec} lag_time=${timeLag}s ` +
         `wal_lag=${walLagMB}MB batch=${this.batch.size} ack_lsn=${this.lastAckLsn} cur_lsn=${curLsn}`
     );
+
+    // Reload schema (types) + approved column set so an operator schema-sync or
+    // a PG DDL change is picked up within one tick. Uses this.pg sequentially
+    // (same connection as the lag query above) to avoid concurrent queries.
+    try {
+      this.schema = await loadSchema(this.pg, this.config.cdc.tables);
+      for (const t of this.config.cdc.tables) {
+        const a = await this.sink.getApprovedColumns(t);
+        if (a) this.approved[t] = a;
+      }
+    } catch (e) {
+      log.warn('schema reload failed:', e.message);
+    }
   }
 
   async stop() {

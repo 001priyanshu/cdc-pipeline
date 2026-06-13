@@ -1,0 +1,141 @@
+# Custom CDC Pipeline: PostgreSQL → MongoDB
+
+A from-scratch Change Data Capture pipeline that snapshots two related PostgreSQL
+tables into MongoDB, then streams every `INSERT`/`UPDATE`/`DELETE` in near-real-time
+using **PostgreSQL logical replication (pgoutput)**. Built in Node.js, no off-the-shelf
+CDC tool. Resilient under load: it may lag, but it never loses events or crashes, and
+it self-heals.
+
+See **[DESIGN.md](DESIGN.md)** for architecture, data flow, failure modes, measured
+lag numbers, the tuning guide, and the 10× analysis.
+
+## Architecture (one command)
+
+```
+docker compose up        # starts Postgres (wal_level=logical) + MongoDB + the pipeline
+```
+
+`docker compose up` brings up all three services. On first start the pipeline creates a
+replication slot, snapshots both tables into Mongo, then switches to streaming.
+
+## Prerequisites
+
+- Docker + Docker Compose
+- Node.js ≥ 20 on the host (only to run the correctness suite and, optionally, the
+  seed/load scripts directly)
+- Host ports **5433** (Postgres) and **27018** (Mongo) are published for host-run
+  scripts/tests. Inside the compose network the services use the standard 5432/27017.
+
+## Quick start (end to end)
+
+The initial snapshot captures whatever already exists, so **seed before the pipeline’s
+first start**:
+
+```bash
+# 1. start the databases
+docker compose up -d postgres mongo
+
+# 2. seed 500k orders + ~1.75M order_items (one command)
+docker compose run --rm seed node seed/seed.js --orders=500000
+
+# 3. start the pipeline — it snapshots the seeded data, then streams
+docker compose up -d pipeline
+docker compose logs -f pipeline        # watch snapshot progress + lag metrics
+
+# 4. run the correctness suite (on the host — it restarts the pipeline for T6)
+npm install
+npm test
+
+# 5. run the load simulation
+docker compose run --rm load node load/load_test.js --duration 120
+```
+
+> `docker compose up` (no service) brings up all three services in one command as required.
+> On a fresh database, bring the pipeline up *after* seeding so the initial snapshot
+> captures the seed. If the pipeline first starts against an empty DB, seeded rows still
+> arrive — they just stream in as INSERTs instead of via the (faster) snapshot.
+
+## Components & commands
+
+| Command | What it does |
+|---|---|
+| `docker compose up -d` | Postgres + MongoDB + pipeline |
+| `docker compose run --rm seed node seed/seed.js [--orders=N]` | COPY-based seed (default 500k orders) |
+| `docker compose run --rm load node load/load_test.js [--duration S --insert-rate R --update-rate R --delete-rate R]` | Load simulation + summary |
+| `npm test` (host) | Correctness suite T1–T10, prints PASS/FAIL + `X/10` |
+| `docker compose exec pipeline node src/index.js schema-sync` | Propagate a PG schema change to Mongo + backfill |
+| `docker compose exec pipeline node src/index.js status` | Slot position, WAL lag, Mongo counts |
+
+### Seed
+
+`seed/seed.js` truncates and reloads the source tables via `COPY` (≈20s for 500k+1.75M
+rows). `--orders=N` sets the order count; items are 2–5 per order.
+
+### Load simulation
+
+`load/load_test.js` drives a continuous mixed workload and prints a summary
+(total ops, ops/sec per type, errors). Defaults: insert 4000/s, update 1500/s,
+delete 300/s. DELETEs target `order_items` (leaf rows) to avoid FK-dependent deletes.
+
+### Correctness tests (run on the host)
+
+```bash
+npm install
+npm test          # node tests/run_correctness.js
+```
+
+The suite runs against the live stack and is deterministic (each test creates and
+asserts on its own fresh rows). **T6 restarts the pipeline container**, which is why the
+suite runs on the host rather than inside a container.
+
+| Test | Verifies |
+|---|---|
+| T1 | INSERT propagation |
+| T2 | UPDATE propagation (partial `$set`) |
+| T3 | DELETE propagation (soft-delete) |
+| T4 | 10k-row single-transaction count consistency |
+| T5 | Byte-for-byte field parity (type-aware) on 100 random rows/table |
+| T6 | Restart idempotency (kill + restart mid-stream; no loss/dupes) |
+| T7 | Schema change: new column withheld until sync (bonus) |
+| T8 | Schema sync: backfill + resume replicating the new column (bonus) |
+| T9 | Replication lag stays under SLO (5s) at 2× load (bonus) |
+| T10 | Snapshot completeness (Mongo count == PG count) |
+
+## Schema change workflow (assignment 4.4)
+
+```bash
+docker compose exec postgres psql -U cdc -d shop -c "ALTER TABLE orders ADD COLUMN promo_code TEXT;"
+# new column does NOT appear in Mongo yet (logged as schema drift)
+docker compose exec pipeline node src/index.js schema-sync
+# now: existing Mongo docs null-filled for promo_code; new writes carry real values
+```
+
+## Configuration / tuning knobs
+
+All knobs are env vars (see `.env.example`); change them live and restart the pipeline.
+
+| Var | Default | Purpose |
+|---|---|---|
+| `BATCH_SIZE` | 1000 | max events per Mongo `bulkWrite` |
+| `FLUSH_INTERVAL_MS` | 200 | flush a partial batch after this long (freshness knob) |
+| `MONGO_WRITE_CONCERN` | 1 | `w=1` (or `majority`) |
+| `MONGO_POOL_SIZE` | 10 | Mongo connection pool |
+| `SNAPSHOT_CHUNK_SIZE` | 10000 | rows per snapshot page |
+| `METRICS_INTERVAL_MS` | 5000 | lag/throughput print + schema reload cadence |
+
+Postgres logical-replication knobs (`logical_decoding_work_mem`, `max_slot_wal_keep_size`,
+`wal_level`) are set in `docker-compose.yml`. See DESIGN.md §7.4 for the full guide.
+
+## Project layout
+
+```
+docker-compose.yml      PG (wal_level=logical) + Mongo + pipeline + seed/load/tests
+db/init/01_schema.sql   orders + order_items, FK, enum, publication
+src/                    pipeline.js, snapshot.js, replication.js, mongo.js,
+                        pgtypes.js, schema_sync.js, index.js, config.js, logger.js
+seed/seed.js            COPY-based seed
+load/load_test.js       load simulation
+tests/                  run_correctness.js + helpers.js  (T1–T10)
+docs/load-evidence.md   captured load-test measurements
+DESIGN.md               design document
+```

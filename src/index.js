@@ -13,6 +13,7 @@ const { Pipeline } = require('./pipeline');
 const { slotInfo, currentWalLsn } = require('./replication');
 const { lsnToBigInt } = require('./pgtypes');
 const { MongoSink } = require('./mongo');
+const { schemaSync } = require('./schema_sync');
 const log = require('./logger');
 
 async function check() {
@@ -81,7 +82,7 @@ async function main() {
       process.exit(0);
       break;
     case 'schema-sync':
-      log.info("'schema-sync' is implemented in Phase 5");
+      await schemaSync(config);
       process.exit(0);
       break;
     default:

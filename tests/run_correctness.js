@@ -10,12 +10,14 @@
 //
 // Usage:  node tests/run_correctness.js     (after `docker compose up`)
 
-const { execSync } = require('child_process');
+const { execSync, spawn } = require('child_process');
 const { pgConnect, mongoConnect, poll, insertOrders, valuesMatch } = require('./helpers');
 const { loadSchema } = require('../src/pgtypes');
 
 const TIMEOUT = Number(process.env.TEST_TIMEOUT_MS || 45000);
 const TABLES = ['orders', 'order_items'];
+const RELOAD_MS = Number(process.env.TEST_RELOAD_MS || 8000); // > pipeline metrics/reload tick
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- T1: insert propagation ----
 async function t1({ pg, db }) {
@@ -147,6 +149,101 @@ async function t10({ pg, db }) {
   return { pass: true, reason: 'Mongo live counts equal PG counts for all tables' };
 }
 
+// ---- T7: schema change — new column NOT replicated until sync ----
+async function t7({ pg, db }) {
+  // Reset to a clean pre-ALTER state so the test is deterministic across runs.
+  await pg.query('ALTER TABLE orders DROP COLUMN IF EXISTS t7col');
+  const base = (
+    await pg.query(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema='public' AND table_name='orders' ORDER BY ordinal_position`
+    )
+  ).rows.map((r) => r.column_name);
+  await db.collection('_cdc_schema').updateOne({ _id: 'orders' }, { $set: { columns: base } }, { upsert: true });
+  await sleep(RELOAD_MS); // pipeline reloads approved=base
+
+  await pg.query('ALTER TABLE orders ADD COLUMN t7col TEXT');
+  await sleep(1000);
+  const r = await pg.query(
+    `INSERT INTO orders (customer_email,status,total_amount,is_priority,t7col)
+     VALUES ('t7@test','pending',1,false,'SECRET') RETURNING order_id`
+  );
+  const id = Number(r.rows[0].order_id);
+  const present = await poll(async () => (await db.collection('orders').countDocuments({ _id: id })) === 1, { timeoutMs: TIMEOUT });
+  if (!present) return { pass: false, reason: 'row did not propagate — pipeline may have crashed on the ALTER' };
+  const doc = await db.collection('orders').findOne({ _id: id });
+  const leaked = Object.prototype.hasOwnProperty.call(doc, 't7col');
+  return {
+    pass: !leaked,
+    reason: leaked ? `t7col leaked before sync (=${doc.t7col})` : 'pipeline survived ALTER; new column withheld until sync',
+  };
+}
+
+// ---- T8: schema sync backfills + resumes replicating the new column ----
+async function t8({ pg, db }) {
+  execSync('docker compose exec -T pipeline node src/index.js schema-sync', { stdio: 'ignore' });
+  await sleep(RELOAD_MS); // pipeline reloads approved (now includes t7col)
+
+  const sample = await db.collection('orders').findOne({ _id: 1 });
+  const backfilled = sample && Object.prototype.hasOwnProperty.call(sample, 't7col') && sample.t7col === null;
+
+  const r = await pg.query(
+    `INSERT INTO orders (customer_email,status,total_amount,is_priority,t7col)
+     VALUES ('t8@test','pending',1,false,'AFTERSYNC') RETURNING order_id`
+  );
+  const id = Number(r.rows[0].order_id);
+  const replicated = await poll(
+    async () => {
+      const d = await db.collection('orders').findOne({ _id: id });
+      return d && d.t7col === 'AFTERSYNC';
+    },
+    { timeoutMs: TIMEOUT }
+  );
+  return {
+    pass: backfilled && !!replicated,
+    reason:
+      backfilled && replicated
+        ? 'existing docs null-filled; post-sync values now replicated'
+        : `backfilled=${backfilled} postSyncReplicated=${!!replicated}`,
+  };
+}
+
+// ---- T9: replication lag bound under 2x load (SLO) ----
+async function t9({ pg, db }) {
+  const SLO_S = 5;
+  const child = spawn(
+    'docker',
+    ['compose', 'run', '--rm', 'load', 'node', 'load/load_test.js',
+     '--duration', '30', '--insert-rate', '8000', '--update-rate', '3000', '--delete-rate', '600'],
+    { stdio: 'ignore' }
+  );
+  const childDone = new Promise((res) => child.on('exit', res));
+
+  await sleep(6000); // let 2x load ramp up
+  let maxLag = 0;
+  const deadline = Date.now() + 18000;
+  while (Date.now() < deadline) {
+    const t0 = Date.now();
+    const r = await pg.query(
+      `INSERT INTO orders (customer_email,status,total_amount,is_priority)
+       VALUES ('t9-sentinel','pending',0,false) RETURNING order_id`
+    );
+    const id = Number(r.rows[0].order_id);
+    const seen = await poll(async () => (await db.collection('orders').countDocuments({ _id: id })) === 1, {
+      timeoutMs: SLO_S * 2000,
+      intervalMs: 50,
+    });
+    if (!seen) { maxLag = Infinity; break; }
+    maxLag = Math.max(maxLag, (Date.now() - t0) / 1000);
+    await sleep(2000);
+  }
+  await childDone.catch(() => {});
+  return {
+    pass: maxLag <= SLO_S,
+    reason: `SLO=${SLO_S}s; max end-to-end lag under 2x load = ${maxLag === Infinity ? '>' + SLO_S * 2 + 's (timeout)' : maxLag.toFixed(2) + 's'}`,
+  };
+}
+
 const TESTS = [
   ['T1', 'Insert propagation', t1],
   ['T2', 'Update propagation', t2],
@@ -154,6 +251,9 @@ const TESTS = [
   ['T4', 'Bulk insert consistency', t4],
   ['T5', 'Row-level field parity', t5],
   ['T6', 'Restart idempotency', t6],
+  ['T7', 'Schema change — new column', t7],
+  ['T8', 'Schema sync', t8],
+  ['T9', 'Replication lag bound', t9],
   ['T10', 'Snapshot completeness', t10],
 ];
 
