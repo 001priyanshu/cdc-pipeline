@@ -94,10 +94,46 @@ db.orders.findOne({_id:42})            // _deleted:true + _deleted_at after DELE
 ```
 Tip — watch the source live instead of re-querying, inside psql: `SELECT count(*), max(order_id) FROM orders \watch 1`
 
-### D. Prefer a GUI?
-Connect any client to the host-mapped ports and watch rows appear in the destination as you change the source:
-- **Postgres** — `localhost:5433`, user `cdc` / pass `cdc` / db `shop`  (TablePlus, DBeaver, pgAdmin)
-- **MongoDB** — `localhost:27018`  (MongoDB Compass)
+### D. Prefer a GUI? (TablePlus + MongoDB Compass)
+Connect both clients to the **host-mapped ports** (not the standard 5432/27017 — those are
+remapped to avoid clashing with any local Postgres/Mongo you already run).
+
+**TablePlus → Postgres (source):** New connection → PostgreSQL:
+
+| Field | Value |
+|---|---|
+| Host | `127.0.0.1` |
+| Port | **`5433`** |
+| User | `cdc` |
+| Password | `cdc` |
+| Database | `shop` |
+| SSL mode | OFF (not required) |
+
+Test → Connect → open the `public` schema → tables **`orders`** and **`order_items`**.
+
+**MongoDB Compass → Mongo (destination):** connection string:
+```
+mongodb://localhost:27018
+```
+Connect → database **`shop`** → collections `orders`, `order_items` (data) plus `_cdc_state`
+(saved offset) and `_cdc_schema` (approved columns).
+
+**Watch a change flow, side by side:**
+1. TablePlus SQL editor:
+   ```sql
+   INSERT INTO orders (customer_email,status,total_amount,is_priority)
+     VALUES ('gui@test','pending',12.34,true) RETURNING order_id;   -- note the id, e.g. 690001
+   ```
+2. Compass → `orders` → filter `{ _id: 690001 }` → **Find** → the doc appears in ~1s
+   (`total_amount` as `Decimal128`, timestamps as `Date`, `_id` as `Long`).
+3. TablePlus: `UPDATE orders SET status='shipped' WHERE order_id=690001;` → re-Find in Compass → `status` is `shipped`.
+4. TablePlus: `DELETE FROM orders WHERE order_id=690001;` → re-Find → the doc now has **`_deleted: true`** + `_deleted_at`.
+
+You can also edit/delete rows directly in TablePlus's grid (it generates the UPDATE/DELETE)
+and watch Compass follow. Under a load run (`docker compose run --rm load node load/load_test.js --duration 30`),
+hit refresh (⌘R) in both — counts climb together; sort `orders` by `_id` descending in Compass
+to see new rows stream in. To see only "live" rows in Compass (matching the Postgres count),
+filter `{ _deleted: { $ne: true } }`.
 
 > **`docker compose` vs `docker exec`:** `docker compose …`/`npm run …` only work **inside** the project folder. From any other directory, address the containers by name instead — e.g. `docker exec cdc_postgres psql -U cdc -d shop` or `docker exec cdc_mongo mongosh shop`.
 
