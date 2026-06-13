@@ -1,0 +1,107 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: cdc_postgres
+    environment:
+      POSTGRES_USER: cdc
+      POSTGRES_PASSWORD: cdc
+      POSTGRES_DB: shop
+    # Logical replication + tunables (documented in DESIGN.md 7.4).
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=logical"
+      - "-c"
+      - "max_wal_senders=10"
+      - "-c"
+      - "max_replication_slots=10"
+      - "-c"
+      - "logical_decoding_work_mem=256MB"   # raise from 64MB default -> fewer pg_replslot spill files under big tx
+      - "-c"
+      - "max_slot_wal_keep_size=4GB"        # cap WAL retention if pipeline stalls (bounds slot-bloat failure mode)
+    # Host port remapped to 5433 to avoid clashing with a native Postgres on 5432.
+    # Containers on this network still reach it as postgres:5432.
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cdc -d shop"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mongo:
+    image: mongo:7
+    container_name: cdc_mongo
+    # Host port remapped to 27018 to avoid clashing with another local Mongo on 27017.
+    ports:
+      - "27018:27017"
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval \"db.adminCommand('ping').ok\" | grep -q 1"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # Long-running CDC pipeline (snapshot then stream).
+  pipeline:
+    build: .
+    container_name: cdc_pipeline
+    env_file: .env
+    # Bind-mount the project for fast iteration; deps come from the image's
+    # node_modules (declared as an anonymous volume so the mount doesn't hide it).
+    volumes:
+      - .:/app
+      - /app/node_modules
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ---- one-shot tool services (do not auto-start with `docker compose up`) ----
+  seed:
+    build: .
+    profiles: ["tools"]
+    env_file: .env
+    volumes:
+      - .:/app
+      - /app/node_modules
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["node", "seed/seed.js"]
+
+  load:
+    build: .
+    profiles: ["tools"]
+    env_file: .env
+    volumes:
+      - .:/app
+      - /app/node_modules
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["node", "load/load_test.js"]
+
+  tests:
+    build: .
+    profiles: ["tools"]
+    env_file: .env
+    volumes:
+      - .:/app
+      - /app/node_modules
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    command: ["node", "--test", "tests/"]
+
+volumes:
+  pgdata:
+  mongodata:
