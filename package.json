@@ -10,7 +10,10 @@
     "status": "node src/index.js status",
     "seed": "node seed/seed.js",
     "load": "node load/load_test.js",
-    "test": "node tests/run_correctness.js"
+    "test": "node tests/run_correctness.js",
+    "psql": "docker compose exec postgres psql -U cdc -d shop",
+    "mongo": "docker compose exec mongo mongosh shop",
+    "watch": "bash scripts/watch.sh"
   },
   "dependencies": {
     "mongodb": "^6.8.0",

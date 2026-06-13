@@ -55,6 +55,52 @@ docker compose run --rm load node load/load_test.js --duration 120
 > captures the seed. If the pipeline first starts against an empty DB, seeded rows still
 > arrive — they just stream in as INSERTs instead of via the (faster) snapshot.
 
+## See the data flow (verify it works)
+
+Watch Postgres (source) and MongoDB (destination) stay in sync — from quickest to most hands-on.
+
+### A. One-command yes/no
+```bash
+npm install && npm test          # inserts/updates/deletes and asserts each propagated -> "10/10 tests passed"
+```
+
+### B. Live counter — watch both tables move together
+```bash
+# terminal 1: refreshes once a second -> "PG orders: N | Mongo orders: N | diff: 0"
+npm run watch
+# terminal 2: drive changes
+docker compose run --rm load node load/load_test.js --duration 30
+```
+Both counts climb together; `diff` stays ~0 and returns to exactly 0 when load stops. `Ctrl-C` to stop the watch.
+
+### C. Manual — change a row in Postgres, see it in MongoDB
+Open two shells:
+```bash
+npm run psql      # interactive SQL on the SOURCE (orders / order_items)
+npm run mongo     # interactive MongoDB shell on the DESTINATION
+```
+In the **psql** shell, run DML and note the returned id:
+```sql
+INSERT INTO orders (customer_email,status,total_amount,is_priority)
+  VALUES ('me@test','pending',5.00,true) RETURNING order_id;   -- say it returns 42
+UPDATE orders SET status='shipped', total_amount=99.99 WHERE order_id=42;
+DELETE FROM orders WHERE order_id=42;
+```
+In the **mongo** shell, query the same id after each step (changes land in ~1s):
+```js
+db.orders.findOne({_id:42})            // appears after INSERT — typed: Long / Decimal128 / Date
+db.orders.findOne({_id:42}).status     // 'shipped' after UPDATE (partial $set, other fields untouched)
+db.orders.findOne({_id:42})            // _deleted:true + _deleted_at after DELETE (soft delete)
+```
+Tip — watch the source live instead of re-querying, inside psql: `SELECT count(*), max(order_id) FROM orders \watch 1`
+
+### D. Prefer a GUI?
+Connect any client to the host-mapped ports and watch rows appear in the destination as you change the source:
+- **Postgres** — `localhost:5433`, user `cdc` / pass `cdc` / db `shop`  (TablePlus, DBeaver, pgAdmin)
+- **MongoDB** — `localhost:27018`  (MongoDB Compass)
+
+> **`docker compose` vs `docker exec`:** `docker compose …`/`npm run …` only work **inside** the project folder. From any other directory, address the containers by name instead — e.g. `docker exec cdc_postgres psql -U cdc -d shop` or `docker exec cdc_mongo mongosh shop`.
+
 ## Components & commands
 
 | Command | What it does |
@@ -63,6 +109,9 @@ docker compose run --rm load node load/load_test.js --duration 120
 | `docker compose run --rm seed node seed/seed.js [--orders=N]` | COPY-based seed (default 500k orders) |
 | `docker compose run --rm load node load/load_test.js [--duration S --insert-rate R --update-rate R --delete-rate R]` | Load simulation + summary |
 | `npm test` (host) | Correctness suite T1–T10, prints PASS/FAIL + `X/10` |
+| `npm run watch` | Live PG-vs-Mongo `orders` counter (verify sync in real time) |
+| `npm run psql` | Interactive SQL shell on the source (`orders` / `order_items`) |
+| `npm run mongo` | Interactive MongoDB shell on the destination |
 | `docker compose exec pipeline node src/index.js schema-sync` | Propagate a PG schema change to Mongo + backfill |
 | `docker compose exec pipeline node src/index.js status` | Slot position, WAL lag, Mongo counts |
 
