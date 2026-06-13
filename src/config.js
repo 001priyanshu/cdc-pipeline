@@ -35,17 +35,9 @@ const config = {
   tuning: {
     batchSize: num('BATCH_SIZE', 1000),
     flushIntervalMs: num('FLUSH_INTERVAL_MS', 200),
-    queueMax: num('QUEUE_MAX', 20000),
     snapshotChunkSize: num('SNAPSHOT_CHUNK_SIZE', 10000),
     metricsIntervalMs: num('METRICS_INTERVAL_MS', 5000),
-    statusIntervalMs: num('STATUS_INTERVAL_MS', 10000),
   },
-};
-
-// Per-table primary key + the column we treat as Mongo _id.
-config.cdc.tableKeys = {
-  orders: 'order_id',
-  order_items: 'item_id',
 };
 
 // Write concern as the mongodb driver expects it ("majority" string or int).

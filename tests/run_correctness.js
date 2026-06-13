@@ -6,18 +6,18 @@
 // asserts on exactly those, so re-running yields the same result.
 //
 //   Required : T1, T2, T3, T4, T5, T6, T10
-//   Bonus    : T7, T8 (schema change), T9 (lag bound)  -> added in later phases
+//   Bonus    : T7, T8 (schema change), T9 (lag bound)
 //
 // Usage:  node tests/run_correctness.js     (after `docker compose up`)
 
 const { execSync, spawn } = require('child_process');
 const { pgConnect, mongoConnect, poll, insertOrders, valuesMatch } = require('./helpers');
 const { loadSchema } = require('../src/pgtypes');
+const { sleep } = require('../src/cli');
 
 const TIMEOUT = Number(process.env.TEST_TIMEOUT_MS || 45000);
 const TABLES = ['orders', 'order_items'];
 const RELOAD_MS = Number(process.env.TEST_RELOAD_MS || 8000); // > pipeline metrics/reload tick
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- T1: insert propagation ----
 async function t1({ pg, db }) {

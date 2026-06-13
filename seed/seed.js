@@ -12,11 +12,7 @@ const { from: copyFrom } = require('pg-copy-streams');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 const { config } = require('../src/config');
-
-function arg(name, def) {
-  const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return hit ? Number(hit.split('=')[1]) : def;
-}
+const { arg } = require('../src/cli');
 
 const TOTAL_ORDERS = arg('orders', 500000);
 const MIN_ITEMS = arg('min-items', 2);
@@ -74,25 +70,20 @@ function makeRowStream(total, makeRow) {
 function makeItemStream(totalOrders) {
   let order = 1;
   let remainingForOrder = 0;
-  let produced = 0;
-  return {
-    stream: new Readable({
-      read() {
-        let ok = true;
-        for (let n = 0; n < 2000 && order <= totalOrders && ok; n++) {
-          if (remainingForOrder === 0) {
-            remainingForOrder = MIN_ITEMS + ((Math.random() * (MAX_ITEMS - MIN_ITEMS + 1)) | 0);
-          }
-          ok = this.push(itemRow(order));
-          produced++;
-          remainingForOrder--;
-          if (remainingForOrder === 0) order++;
+  return new Readable({
+    read() {
+      let ok = true;
+      for (let n = 0; n < 2000 && order <= totalOrders && ok; n++) {
+        if (remainingForOrder === 0) {
+          remainingForOrder = MIN_ITEMS + ((Math.random() * (MAX_ITEMS - MIN_ITEMS + 1)) | 0);
         }
-        if (order > totalOrders) this.push(null);
-      },
-    }),
-    count: () => produced,
-  };
+        ok = this.push(itemRow(order));
+        remainingForOrder--;
+        if (remainingForOrder === 0) order++;
+      }
+      if (order > totalOrders) this.push(null);
+    },
+  });
 }
 
 async function copyInto(client, sql, source, label) {
@@ -117,11 +108,10 @@ async function main() {
     'orders'
   );
 
-  const items = makeItemStream(TOTAL_ORDERS);
   await copyInto(
     client,
     'COPY order_items (order_id, product_name, quantity, unit_price, is_gift, added_at) FROM STDIN',
-    items.stream,
+    makeItemStream(TOTAL_ORDERS),
     'order_items'
   );
 

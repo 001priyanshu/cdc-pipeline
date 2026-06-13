@@ -6,6 +6,7 @@
 
 const { Client } = require('pg');
 const { MongoClient } = require('mongodb');
+const { sleep } = require('../src/cli');
 
 const PG = {
   host: process.env.TEST_PGHOST || 'localhost',
@@ -35,7 +36,7 @@ async function poll(fn, { timeoutMs = 45000, intervalMs = 250 } = {}) {
     const r = await fn();
     if (r) return r;
     if (Date.now() - start > timeoutMs) return false;
-    await new Promise((res) => setTimeout(res, intervalMs));
+    await sleep(intervalMs);
   }
 }
 
@@ -76,4 +77,4 @@ function valuesMatch(dataType, pgVal, mongoVal) {
   }
 }
 
-module.exports = { PG, MONGO_URL, MONGO_DB, pgConnect, mongoConnect, poll, insertOrders, valuesMatch };
+module.exports = { pgConnect, mongoConnect, poll, insertOrders, valuesMatch };

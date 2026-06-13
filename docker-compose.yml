@@ -61,7 +61,10 @@ services:
         condition: service_healthy
       mongo:
         condition: service_healthy
-    restart: unless-stopped
+    # Auto-restart on crash. Data is never lost regardless (WAL retains it and the
+    # pipeline resumes from its persisted checkpoint); this just restores freshness
+    # without operator action. In production a supervisor (k8s/systemd) owns this.
+    restart: always
 
   # ---- one-shot tool services (do not auto-start with `docker compose up`) ----
   seed:

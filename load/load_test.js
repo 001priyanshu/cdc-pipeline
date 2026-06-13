@@ -12,14 +12,7 @@
 
 const { Pool } = require('pg');
 const { config } = require('../src/config');
-
-function arg(name, def) {
-  const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
-  if (hit) return Number(hit.split('=')[1]);
-  const idx = process.argv.indexOf(`--${name}`);
-  if (idx >= 0 && process.argv[idx + 1]) return Number(process.argv[idx + 1]);
-  return def;
-}
+const { arg, sleep } = require('../src/cli');
 
 const DURATION = arg('duration', 60);
 const INSERT_RATE = arg('insert-rate', 4000);
@@ -32,7 +25,6 @@ const stats = { insert: 0, update: 0, delete: 0, errors: 0 };
 let maxOrder = 0;
 let maxItem = 0;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function randIds(n, max) {
   const a = new Array(n);
   for (let i = 0; i < n; i++) a[i] = 1 + Math.floor(Math.random() * max);

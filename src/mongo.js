@@ -59,12 +59,36 @@ class MongoSink {
   }
 
   // ---- writes ----
-  // Apply already-collapsed ops for one table. ordered:false lets independent
-  // ops run in parallel and continue past a duplicate-key (idempotency-safe).
-  async applyOps(table, ops) {
-    if (!ops.length) return 0;
+  // Build a Mongo bulk operation from a neutral change event. The Mongo-specific
+  // operator vocabulary ($set, replaceOne, soft-delete) lives here, not in the
+  // pipeline, so the pipeline core stays sink-agnostic.
+  static buildOp(e) {
+    if (e.op === 'insert') {
+      return { replaceOne: { filter: { _id: e.id }, replacement: { _id: e.id, ...e.fields }, upsert: true } };
+    }
+    if (e.op === 'update') {
+      // Partial update via $set (assignment 4.2) — not a full-document replace.
+      return { updateOne: { filter: { _id: e.id }, update: { $set: e.fields }, upsert: true } };
+    }
+    // soft delete
+    const at = e.commitTimeMs ? new Date(e.commitTimeMs) : new Date();
+    return { updateOne: { filter: { _id: e.id }, update: { $set: { _deleted: true, _deleted_at: at } }, upsert: true } };
+  }
+
+  // Apply collapsed, neutral events for one table as one unordered bulkWrite.
+  // ordered:false lets independent ops run in parallel and continue past a
+  // duplicate-key (idempotency-safe, because the batch has <=1 op per _id).
+  async applyEvents(table, events) {
+    if (!events.length) return 0;
+    const ops = events.map((e) => MongoSink.buildOp(e));
     await this.coll(table).bulkWrite(ops, { ordered: false, writeConcern: this.wc });
     return ops.length;
+  }
+
+  // Clear a collection — the destination equivalent of a PG TRUNCATE.
+  async clearTable(table) {
+    const res = await this.coll(table).deleteMany({});
+    return res.deletedCount;
   }
 
   // Snapshot upsert of full docs (replace-by-_id, idempotent on re-run).
@@ -82,4 +106,4 @@ class MongoSink {
   }
 }
 
-module.exports = { MongoSink, STATE_ID };
+module.exports = { MongoSink };

@@ -20,10 +20,6 @@ async function createSlot(pg, slot) {
   return rows[0].lsn;
 }
 
-async function dropSlot(pg, slot) {
-  await pg.query('SELECT pg_drop_replication_slot($1)', [slot]);
-}
-
 async function currentWalLsn(pg) {
   const { rows } = await pg.query('SELECT pg_current_wal_lsn()::text AS lsn');
   return rows[0].lsn;
@@ -40,4 +36,4 @@ async function slotInfo(pg, slot) {
   return rows[0] || null;
 }
 
-module.exports = { slotExists, createSlot, dropSlot, currentWalLsn, slotInfo };
+module.exports = { slotExists, createSlot, currentWalLsn, slotInfo };

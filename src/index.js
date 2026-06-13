@@ -3,7 +3,7 @@
 // Entry point + command dispatch.
 //   node src/index.js            -> run the pipeline (snapshot then stream)
 //   node src/index.js status     -> print replication status + Mongo counts
-//   node src/index.js schema-sync-> align Mongo schema with current PG schema (Phase 5)
+//   node src/index.js schema-sync-> align Mongo schema with current PG schema
 //   node src/index.js check      -> one-shot connectivity/wiring check
 
 const { Client } = require('pg');

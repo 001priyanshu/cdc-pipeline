@@ -9,8 +9,6 @@
 
 const { Long, Decimal128 } = require('mongodb');
 
-const PG_EPOCH_MS = 946684800000; // 2000-01-01T00:00:00Z in ms since unix epoch
-
 // Load column data types + primary key for each table from the catalog.
 async function loadSchema(pgClient, tables) {
   const schema = {};
@@ -93,4 +91,4 @@ function commitTimeToMs(bigintMicros) {
   return Number(bigintMicros / 1000n);
 }
 
-module.exports = { loadSchema, toBson, rowToDoc, lsnToBigInt, commitTimeToMs, PG_EPOCH_MS };
+module.exports = { loadSchema, toBson, rowToDoc, lsnToBigInt, commitTimeToMs };

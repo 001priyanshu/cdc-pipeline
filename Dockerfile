@@ -6,7 +6,12 @@ WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev
 
-# App source (seed/load/tests are mounted or copied as needed).
+# App source. Copy everything runnable so the image is self-contained (the
+# compose tool services also bind-mount the project for live iteration).
 COPY src ./src
+COPY seed ./seed
+COPY load ./load
+COPY tests ./tests
+COPY db ./db
 
 CMD ["node", "src/index.js"]
