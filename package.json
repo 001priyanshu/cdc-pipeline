@@ -13,7 +13,8 @@
     "test": "node tests/run_correctness.js",
     "psql": "docker compose exec postgres psql -U cdc -d shop",
     "mongo": "docker compose exec mongo mongosh shop",
-    "watch": "bash scripts/watch.sh"
+    "watch": "bash scripts/watch.sh",
+    "api": "node tools/api.js"
   },
   "dependencies": {
     "mongodb": "^6.8.0",

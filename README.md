@@ -101,6 +101,49 @@ Connect any client to the host-mapped ports and watch rows appear in the destina
 
 > **`docker compose` vs `docker exec`:** `docker compose …`/`npm run …` only work **inside** the project folder. From any other directory, address the containers by name instead — e.g. `docker exec cdc_postgres psql -U cdc -d shop` or `docker exec cdc_mongo mongosh shop`.
 
+### E. HTTP API (Postman / curl)
+A tiny local demo server lets you drive the source and read the destination over HTTP.
+> Note: this is a **local testing convenience**, not part of the pipeline — the assignment is backend-only (no UI). It just wraps psql/mongosh in endpoints.
+
+```bash
+docker compose up -d            # stack must be running
+npm run api                     # http://localhost:4545  (override with API_PORT=...)
+```
+
+| Method & path | Does |
+|---|---|
+| `GET /health` | liveness |
+| `GET /counts` | PG vs Mongo counts for both tables + `inSync` |
+| `GET /status` | replication slot lag + persisted checkpoint |
+| `POST /orders` | insert an order in Postgres |
+| `GET /orders/:id` | read the **same row from both** PG and Mongo, side by side |
+| `PATCH /orders/:id` | update an order (partial `$set`) |
+| `DELETE /orders/:id` | delete in PG → soft-delete in Mongo |
+| `POST /orders/:id/items` | insert a child `order_item` (FK demo) |
+
+Full lifecycle with curl — create, watch it appear in Mongo, update, delete:
+```bash
+# create (note the returned order_id, e.g. 689527)
+curl -s -X POST http://localhost:4545/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"customer_email":"postman@you.com","status":"pending","total_amount":12.34,"is_priority":true}'
+
+# read the SAME row from both DBs — "inSync": true once it propagates (~1s)
+curl -s http://localhost:4545/orders/689527
+
+# update — re-GET to see status/amount change in Mongo
+curl -s -X PATCH http://localhost:4545/orders/689527 \
+  -H 'Content-Type: application/json' -d '{"status":"shipped","total_amount":99.99}'
+
+# delete — re-GET to see "_deleted": true in Mongo (Postgres row is gone)
+curl -s -X DELETE http://localhost:4545/orders/689527
+
+# counts + slot lag
+curl -s http://localhost:4545/counts
+curl -s http://localhost:4545/status
+```
+In Postman: `POST http://localhost:4545/orders` with a raw-JSON body, then `GET http://localhost:4545/orders/{{id}}` and watch `mongo` fill in and `inSync` flip to `true`.
+
 ## Components & commands
 
 | Command | What it does |
@@ -112,6 +155,7 @@ Connect any client to the host-mapped ports and watch rows appear in the destina
 | `npm run watch` | Live PG-vs-Mongo `orders` counter (verify sync in real time) |
 | `npm run psql` | Interactive SQL shell on the source (`orders` / `order_items`) |
 | `npm run mongo` | Interactive MongoDB shell on the destination |
+| `npm run api` | Local HTTP demo API on `:4545` for curl/Postman (dev convenience) |
 | `docker compose exec pipeline node src/index.js schema-sync` | Propagate a PG schema change to Mongo + backfill |
 | `docker compose exec pipeline node src/index.js status` | Slot position, WAL lag, Mongo counts |
 
@@ -187,6 +231,8 @@ src/                    pipeline.js (orchestrator) · batcher.js (LWW batching) 
 seed/seed.js            COPY-based seed
 load/load_test.js       load simulation
 tests/                  run_correctness.js + helpers.js  (T1–T10)
+tools/api.js            local HTTP demo API for curl/Postman (dev convenience)
+scripts/watch.sh        live PG-vs-Mongo counter
 docs/load-evidence.md   captured load-test measurements
 DESIGN.md               design document
 ```
