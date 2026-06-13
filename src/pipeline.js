@@ -100,11 +100,7 @@ class Pipeline {
 
     service.on('data', (lsn, msg) => this.onMessage(lsn, msg));
     service.on('error', (err) => log.error('replication stream error:', err.message));
-    service.on('heartbeat', async (lsn, _t, shouldRespond) => {
-      // Only confirm our durable position, never the heartbeat's (which may be
-      // ahead of what we've applied).
-      if (shouldRespond) await this._ack(this.lastAckLsn !== ZERO_LSN ? this.lastAckLsn : lsn);
-    });
+    service.on('heartbeat', (lsn) => this.onHeartbeat(lsn));
 
     log.info('subscribing to logical replication stream...');
     return service.subscribe(plugin, cfg.cdc.slotName).catch(async (err) => {
@@ -194,6 +190,23 @@ class Pipeline {
     return { updateOne: { filter: { _id: e.id }, update: { $set: { _deleted: true, _deleted_at: at } }, upsert: true } };
   }
 
+  // Keepalives arrive only when the data queue is drained. We run this through
+  // the flush chain so it executes AFTER any in-flight flush; if the batch is
+  // then empty, every delivered change is durably applied, so it is safe to
+  // confirm up to the server's WAL position `lsn`. This trims WAL during idle /
+  // irrelevant-write periods (e.g. autovacuum) and prevents slot bloat.
+  onHeartbeat(lsn) {
+    this._flushChain = this._flushChain
+      .then(async () => {
+        if (this.batch.size === 0 && lsnToBigInt(lsn) > lsnToBigInt(this.lastAckLsn)) {
+          this.lastAckLsn = lsn;
+          await this.sink.setCheckpoint(lsn, this.lastAppliedCommitTimeMs);
+        }
+        await this._ack(this.lastAckLsn);
+      })
+      .catch((e) => log.warn('heartbeat ack failed:', e.message));
+  }
+
   flush() {
     this._flushChain = this._flushChain.then(() => this._doFlush()).catch((e) => log.error('flush failed:', e.message));
     return this._flushChain;
@@ -259,14 +272,20 @@ class Pipeline {
   async printMetrics() {
     let curLsn = 'n/a';
     let walLagMB = 'n/a';
+    let lagBytes = 0;
     try {
       curLsn = await currentWalLsn(this.pg);
-      const lagBytes = Number(lsnToBigInt(curLsn) - lsnToBigInt(this.lastAckLsn));
+      lagBytes = Number(lsnToBigInt(curLsn) - lsnToBigInt(this.lastAckLsn));
       walLagMB = (lagBytes / 1048576).toFixed(2);
     } catch (_) {}
-    const timeLag = this.lastAppliedCommitTimeMs
-      ? ((Date.now() - this.lastAppliedCommitTimeMs) / 1000).toFixed(1)
-      : 'n/a';
+    // When caught up (slot at HEAD and nothing buffered) there is nothing in
+    // flight, so report 0 rather than the time-since-last-change artifact.
+    const caughtUp = lagBytes < 1048576 && this.batch.size === 0;
+    const timeLag = caughtUp
+      ? '0.0'
+      : this.lastAppliedCommitTimeMs
+        ? ((Date.now() - this.lastAppliedCommitTimeMs) / 1000).toFixed(1)
+        : 'n/a';
     const opsPerSec = (this.appliedSinceTick / (this.config.tuning.metricsIntervalMs / 1000)).toFixed(0);
     this.appliedSinceTick = 0;
     log.info(
